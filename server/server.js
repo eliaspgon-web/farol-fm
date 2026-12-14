@@ -52,9 +52,9 @@ db.exec(`CREATE TABLE IF NOT EXISTS docs (col TEXT NOT NULL, id TEXT NOT NULL, d
 const COLS = ['posts', 'videos', 'produtos', 'cupons', 'promocoes', 'pedidos', 'oracoes', 'musicas', 'conversas', 'anuncios', 'comentarios'];
 // perfis: admin (tudo), redacao (jornalismo), loja (vendas + atendimento)
 // Perfis da equipe: cada um enxerga e altera só os módulos liberados (o painel usa os mesmos nomes)
-const TODOS_MODULOS = ['dash', 'atendimento', 'equipe', 'aparencia', 'publicidade', 'redacao', 'posts', 'comentarios', 'videos', 'oracoes', 'radio', 'redes', 'loja', 'pedidos', 'clientes', 'produtos', 'estoque', 'promocoes', 'cupons', 'campanhas', 'financeiro', 'pagamentos'];
+const TODOS_MODULOS = ['dash', 'atendimento', 'equipe', 'aparencia', 'publicidade', 'redacao', 'posts', 'automatico', 'comentarios', 'videos', 'oracoes', 'radio', 'redes', 'loja', 'pedidos', 'clientes', 'produtos', 'estoque', 'promocoes', 'cupons', 'campanhas', 'financeiro', 'pagamentos'];
 const PERFIS = {
-  admin: { m: TODOS_MODULOS, pub: true }, editor: { m: ['dash', 'redacao', 'posts', 'comentarios', 'videos', 'oracoes', 'radio', 'redes'], pub: true },
+  admin: { m: TODOS_MODULOS, pub: true }, editor: { m: ['dash', 'redacao', 'posts', 'automatico', 'comentarios', 'videos', 'oracoes', 'radio', 'redes'], pub: true },
   jornalista: { m: ['dash', 'redacao', 'posts', 'comentarios', 'videos'], pub: true }, colunista: { m: ['dash', 'posts'], pub: false },
   locutor: { m: ['dash', 'radio', 'oracoes', 'redes', 'videos'], pub: false },
   gerente: { m: ['dash', 'loja', 'pedidos', 'clientes', 'produtos', 'estoque', 'promocoes', 'cupons', 'campanhas', 'financeiro', 'pagamentos', 'atendimento'], pub: false },
@@ -844,6 +844,44 @@ function atualizarPrevias() {
     }).then((r) => { if (!r.ok) console.warn('Prévias: GitHub respondeu', r.status); }).catch((e) => console.warn('Prévias:', e.message));
   }, 20000);
 }
+
+/* ------------------------------------------------ postagem automática (fontes de notícias) */
+const importador = require('./importador');
+importador.iniciar({ all, get, put, del: (c, id) => q.del.run(c, id), uid, aoPublicar: () => atualizarPrevias() });
+app.get('/api/admin/importador', auth('automatico'), (req, res) => {
+  res.json({ ...importador.estado(), fontes: all('fontes').sort((a, b) => String(a.nome).localeCompare(b.nome)), log: ((get('importlog', 'main') || {}).itens || []).slice(0, 40),
+    automaticas: all('posts').filter((p) => p.origem === 'auto').length });
+});
+app.put('/api/admin/importador', auth('automatico'), (req, res) => {
+  const b = req.body || {}; const c = { id: 'importador', ...importador.conf() };
+  if ('ativo' in b) c.ativo = !!b.ativo;
+  if (typeof b.iaKey === 'string') { const k = b.iaKey.trim(); if (k && !/^sk-ant-/.test(k)) return res.status(400).json({ error: 'A chave da IA começa com sk-ant-' }); c.iaKey = k || undefined; }
+  if (typeof b.iaModelo === 'string' && b.iaModelo.trim()) c.iaModelo = b.iaModelo.trim();
+  put('secrets', c); if (c.ativo) setTimeout(() => importador.tick(), 500);
+  res.json(importador.estado());
+});
+const fonteOk = (b, f = {}) => {
+  let url; try { url = new URL(String(b.url || f.url || '').trim()); } catch { return null; }
+  if (!/^https?:$/.test(url.protocol)) return null;
+  return { ...f, nome: String(b.nome ?? f.nome ?? url.host).trim().slice(0, 60) || url.host, url: url.href, feed: b.url && b.url !== f.url ? '' : f.feed || '',
+    categoria: String(b.categoria ?? f.categoria ?? 'Mundo Cristão').slice(0, 40), ativo: b.ativo ?? f.ativo ?? true,
+    intervalo: Math.max(10, Math.min(1440, +(b.intervalo ?? f.intervalo ?? 30) || 30)), max: Math.max(1, Math.min(30, +(b.max ?? f.max ?? 8) || 8)),
+    autoPublicar: b.autoPublicar ?? f.autoPublicar ?? true, reescrever: b.reescrever ?? f.reescrever ?? true };
+};
+app.post('/api/admin/fontes', auth('automatico'), (req, res) => {
+  const b = req.body || {}; const atual = b.id ? get('fontes', b.id) : null;
+  const f = fonteOk(b, atual || { id: uid(), importadas: 0 }); if (!f) return res.status(400).json({ error: 'Endereço do site inválido' });
+  put('fontes', f); res.json(f);
+});
+app.delete('/api/admin/fontes/:id', auth('automatico'), (req, res) => { q.del.run('fontes', req.params.id); res.json({ ok: true }); });
+app.post('/api/admin/fontes/:id/rodar', auth('automatico'), ok(async (req, res) => {
+  const f = get('fontes', req.params.id); if (!f) return res.status(404).json({ error: 'Fonte não encontrada' });
+  res.json(await importador.rodarSeguro(f));
+}));
+app.post('/api/admin/fontes/previa', auth('automatico'), ok(async (req, res) => {
+  const f = fonteOk(req.body || {}, { id: 'previa' }); if (!f) return res.status(400).json({ error: 'Endereço do site inválido' });
+  try { res.json(await importador.rodarFonte(f, { previa: true })); } catch (e) { res.status(400).json({ error: e.message }); }
+}));
 
 /* ------------------------------------------------ RDS: música tocando agora */
 // Lê o título do próprio streaming (metadados ICY do Shoutcast/Icecast) ou de um JSON do painel do streaming.
