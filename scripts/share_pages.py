@@ -6,7 +6,7 @@ mostrarem a prévia correta. O leitor que abre o link é levado à matéria (/#p
 Fontes das notícias: server/seed.json e, se a variável FAROL_API estiver definida,
 as notícias publicadas no servidor (/api/bootstrap). Uso: python3 scripts/share_pages.py site
 """
-import base64, html, io, json, os, sys, unicodedata, urllib.request
+import base64, html, io, json, os, re, sys, unicodedata, urllib.request
 from datetime import datetime, timezone
 from PIL import Image, ImageDraw, ImageFont
 
@@ -41,7 +41,8 @@ def carregar():
     def no_ar(p):
         try: return datetime.fromisoformat(str(p.get('data', '')).replace('Z', '+00:00')) <= agora
         except Exception: return True
-    pub = lambda p: (p.get('status') == 'publicado' if p.get('status') else not p.get('rascunho')) and no_ar(p)   # agendadas só depois da hora
+    codigo = re.compile(r'@media|@font-face|[{}]|\b(min|max)-(device-)?(width|height|pixel-ratio)\b|-webkit-|!important|</?[a-z]', re.I)
+    pub = lambda p: (p.get('status') == 'publicado' if p.get('status') else not p.get('rascunho')) and no_ar(p) and not codigo.search(p.get('titulo') or '')   # agendadas só depois da hora; título com código nunca
     return [p for p in posts.values() if pub(p)]
 
 

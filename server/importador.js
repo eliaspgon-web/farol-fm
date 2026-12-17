@@ -21,6 +21,11 @@ const FONTES_PADRAO = [
 
 let ctx = null; // { all, get, put, del, uid, aoPublicar }
 const stripHtml = (s) => String(s || '').replace(/<[^>]*>/g, ' ').replace(/&nbsp;/g, ' ').replace(/&amp;/g, '&').replace(/&quot;/g, '"').replace(/&#0?39;|&apos;/g, "'").replace(/&lt;/g, '<').replace(/&gt;/g, '>').replace(/&#8217;/g, '’').replace(/&#82(20|21);/g, '"').replace(/&#8211;/g, '–').replace(/\s+/g, ' ').trim();
+// título/resumo com cara de código (CSS, JS, HTML) nunca é publicado
+const pareceCodigo = (t) => /@media|@font-face|@import|[{}]|;\s*[a-z-]+\s*:|\b(min|max)-(device-)?(width|height|pixel-ratio)\b|-webkit-|function\s*\(|=>|<\/?[a-z]|\bvar\(--|!important|\.[a-z][\w-]*\s*\{|https?:\/\/\S+$/i.test(String(t || ''));
+const tituloOk = (t) => { t = String(t || '').trim(); return t.length >= 15 && t.length <= 220 && !pareceCodigo(t) && /[a-zà-ú]{3}/i.test(t); };
+const limpaTitulo = (t, nomeFonte) => { let x = stripHtml(t).replace(/\s*[|–—-]\s*[^|–—-]{2,40}$/, (m) => (nomeFonte && m.toLowerCase().includes(String(nomeFonte).toLowerCase().split(' ')[0]) ? '' : m)).trim(); return x; };
+const textoDoLink = ($, a) => { const c = $(a).clone(); c.find('style,script,noscript,svg,template,img,picture').remove(); const h = c.find('h1,h2,h3,h4').first().text(); return stripHtml(h || c.text() || $(a).attr('title') || $(a).attr('aria-label') || ''); };
 const truncate = (s, n) => (s.length > n ? s.slice(0, n - 1).replace(/\s+\S*$/, '') + '…' : s);
 const conf = () => ctx.get('secrets', 'importador') || {};
 const iaKey = () => conf().iaKey || process.env.ANTHROPIC_API_KEY || '';
@@ -83,8 +88,8 @@ async function itemsFromFeed(feedUrl, max) {
   if (!(await allowed(feedUrl))) throw new Error('feed bloqueado pelo robots.txt');
   const f = await parser.parseURL(feedUrl);
   return f.items.slice(0, max).map((it) => ({
-    title: stripHtml(it.title || ''), link: it.link, date: it.isoDate || it.pubDate,
-    excerpt: stripHtml(it.contentSnippet || it.summary || it.content || ''), image: imageFromItem(it),
+    title: stripHtml(it.title || ''), link: it.link, _modo: 'rss', date: it.isoDate || it.pubDate,
+    excerpt: stripHtml(String(it.contentSnippet || it.summary || it.content || '').replace(/<style[\s\S]*?<\/style>|<script[\s\S]*?<\/script>/gi, '')), image: imageFromItem(it),
     tags: (it.categories || []).filter((x) => typeof x === 'string').slice(0, 5).join(', '),
   }));
 }
@@ -99,7 +104,7 @@ async function itemsFromHtml(listUrl, max) {
     if (!u.pathname.startsWith(base.pathname.replace(/\/?$/, '/')) && base.pathname !== '/') return;
     if ((last.match(/-/g) || []).length < 3 || h === base.href) return;
     if (/\/(tag|categoria|category|autor|author|page)\//.test(u.pathname)) return;
-    seen.add(h); out.push({ link: h, title: $(a).text().trim() });
+    seen.add(h); const tt = textoDoLink($, a); out.push({ link: h, title: tituloOk(tt) ? tt : '' });
   });
   return out.slice(0, max);
 }
@@ -146,8 +151,11 @@ async function enrich(item) {
     const { text } = await fetchText(item.link);
     const $ = cheerio.load(text);
     const meta = (n) => $(`meta[property="${n}"]`).attr('content') || $(`meta[name="${n}"]`).attr('content');
-    item.title = item.title && item.title.length > 15 ? item.title : stripHtml(meta('og:title') || $('h1').first().text() || item.title);
-    item.excerpt = item.excerpt && item.excerpt.length > 60 ? item.excerpt : stripHtml(meta('og:description') || meta('description') || '');
+    const daPagina = [meta('og:title'), meta('twitter:title'), $('h1').first().text()].map((x) => limpaTitulo(x || '', item._fonte)).find(tituloOk);
+    if (daPagina && (!tituloOk(item.title) || item._modo === 'página')) item.title = daPagina;
+    if (!tituloOk(item.title)) item.title = daPagina || '';
+    item.excerpt = item.excerpt && item.excerpt.length > 60 && !pareceCodigo(item.excerpt) ? item.excerpt : stripHtml(meta('og:description') || meta('description') || '');
+    if (pareceCodigo(item.excerpt)) item.excerpt = '';
     item._imgs = findImages($, item.link, meta);
     item.image = item.image || item._imgs[0] || null;
     item.date = item.date || meta('article:published_time');
@@ -220,12 +228,13 @@ async function rodarFonte(f, { previa = false } = {}) {
   if (!items.length) { items = await itemsFromHtml(f.url, max); modo = 'página'; }
   const jaTem = new Set(ctx.all('posts').map((p) => p.fonteUrl).filter(Boolean));
   const novos = previa ? items : items.filter((it) => it.link && !jaTem.has(it.link) && (tentativasSemFoto.get(it.link) || 0) < 8);
+  for (const it of novos) { it._fonte = f.nome; if (modo === 'página') it._modo = 'página'; }
   for (const it of novos) if (!it.image || !it.excerpt || it.excerpt.length < 60 || modo === 'página' || f.reescrever !== false) await enrich(it);
   if (previa) return { feed, modo, itens: novos.slice(0, 6).map(({ title, link, image, excerpt }) => ({ title, link, image, excerpt: truncate(excerpt || '', 200) })) };
 
   let importadas = 0, semFoto = 0;
   for (const it of novos.reverse()) {
-    if (!it.title || it.title.length < 10) continue;
+    if (!tituloOk(it.title)) { log(f.nome, 'ignorada (título inválido): ' + truncate(it.link || '', 90)); continue; }
     if (/devocional/i.test(it.title + ' ' + (it.link || ''))) continue; // a Farol tem devocional/versículo próprio
     const img = await bestImage(it);
     if (!img) { semFoto++; tentativasSemFoto.set(it.link, (tentativasSemFoto.get(it.link) || 0) + 1); continue; } // sem foto não publica
@@ -235,6 +244,10 @@ async function rodarFonte(f, { previa = false } = {}) {
       if (ia) { titulo = ia.titulo || titulo; resumo = ia.resumo || resumo; corpo = ia.texto; chapeu = String(ia.chapeu || '').toUpperCase(); viaIA = true; }
     }
     if (!viaIA) corpo = `${resumo}\n\nA matéria completa está no site ${f.nome} (link abaixo, em “Com informações de”).`; // sem IA: só o resumo; o link vai no crédito
+    if (!tituloOk(titulo)) titulo = it.title; // IA devolveu algo estranho: fica o título da fonte
+    if (pareceCodigo(resumo)) resumo = '';
+    corpo = corpo.split(/\n{2,}/).filter((par) => !pareceCodigo(par) || /^## /.test(par)).join('\n\n');
+    if (!corpo.trim()) continue;
     const quando = it.date && !isNaN(Date.parse(it.date)) && Date.parse(it.date) < Date.now() ? new Date(Date.parse(it.date)).toISOString() : new Date().toISOString();
     const post = {
       id: ctx.uid(), tipo: 'Notícia', titulo: truncate(titulo, 140), chapeu: truncate(chapeu, 30), resumo, corpo,
@@ -257,6 +270,29 @@ async function rodarSeguro(f) {
   }
 }
 
+// ---------- conserto: matérias automáticas que saíram com título/resumo de código ----------
+async function consertar() {
+  const ruins = ctx.all('posts').filter((p) => p.origem === 'auto' && (!tituloOk(p.titulo) || pareceCodigo(p.resumo)));
+  let ok = 0, tiradas = 0;
+  for (const p of ruins) {
+    let novo = tituloOk(p.titulo) ? p.titulo : '';
+    let resumo = pareceCodigo(p.resumo) ? '' : p.resumo;
+    if ((!novo || !resumo) && p.fonteUrl) {
+      try {
+        const { text } = await fetchText(p.fonteUrl); const $ = cheerio.load(text);
+        const meta = (n) => $(`meta[property="${n}"]`).attr('content') || $(`meta[name="${n}"]`).attr('content');
+        novo = novo || [meta('og:title'), meta('twitter:title'), $('h1').first().text()].map((x) => limpaTitulo(x || '', p.fonte)).find(tituloOk) || '';
+        if (!resumo) { const d = stripHtml(meta('og:description') || meta('description') || ''); resumo = pareceCodigo(d) ? '' : truncate(d, 300); }
+      } catch { /* site fora do ar: tira do ar */ }
+    }
+    const corpo = String(p.corpo || '').split(/\n{2,}/).filter((par) => !pareceCodigo(par) || /^## /.test(par)).join('\n\n');
+    if (novo) { ctx.put('posts', { ...p, titulo: truncate(novo, 140), resumo, corpo: corpo || resumo }); ok++; }
+    else { ctx.put('posts', { ...p, status: 'revisao', resumo, corpo }); tiradas++; }
+  }
+  if (ok || tiradas) { log('Conserto', `${ok} título(s) corrigido(s)${tiradas ? `, ${tiradas} enviada(s) para revisão` : ''}`); ctx.aoPublicar(); }
+  return { ok, tiradas };
+}
+
 // ---------- agendador ----------
 let rodando = false;
 async function tick() {
@@ -275,8 +311,9 @@ function semear() {
 function iniciar(c) {
   ctx = c; semear();
   if (process.env.IMPORTADOR_OFF === '1') return console.log('[importador] desligado por IMPORTADOR_OFF=1');
+  setTimeout(() => consertar().catch((e) => console.warn('[importador] conserto:', e.message)), 5000);
   setTimeout(tick, 15000); setInterval(tick, 60e3);
 }
 const estado = () => ({ ativo: conf().ativo !== false, temIA: !!iaKey(), iaOrigem: conf().iaKey ? 'painel' : process.env.ANTHROPIC_API_KEY ? 'servidor' : '', iaModelo: conf().iaModelo || 'claude-haiku-5-5', ia: iaStatus, rodando });
 
-module.exports = { iniciar, rodarFonte, rodarSeguro, tick, estado, conf };
+module.exports = { consertar, pareceCodigo, tituloOk, iniciar, rodarFonte, rodarSeguro, tick, estado, conf };

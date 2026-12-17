@@ -1118,7 +1118,8 @@ const DB={
 const ST=()=>S.data.settings||{};
 const cats=()=>ST().categorias.split(',').map(s=>s.trim()).filter(Boolean);
 const catsLoja=()=>ST().catLoja.split(',').map(s=>s.trim()).filter(Boolean);
-const isPub=p=>(p.status?p.status==='publicado':!p.rascunho)&&Date.parse(p.data)<=Date.now();
+const tituloCodigo=t=>/@media|@font-face|[{}]|\b(min|max)-(device-)?(width|height|pixel-ratio)\b|-webkit-|!important|<\/?[a-z]/i.test(String(t||''));
+const isPub=p=>(p.status?p.status==='publicado':!p.rascunho)&&Date.parse(p.data)<=Date.now()&&!tituloCodigo(p.titulo);
 const postsSorted=()=>[...S.data.posts].filter(isPub).sort((a,b)=>new Date(b.data)-new Date(a.data));
 const TIPOS=['Notícia','Coluna','Artigo','Entrevista','Agenda'];
 const PSTATUS={rascunho:['Rascunho',''],revisao:['Em revisão','warn'],publicado:['Publicado','ok']};
